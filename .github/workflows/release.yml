@@ -29,6 +29,10 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      # Limited to the navigation tests: the SDK 36 Robolectric tests need a newer JDK than 17.
+      - name: Run navigation tests
+        run: ./gradlew testDebugUnitTest --tests 'com.watchnav.com.Nav*' --tests 'com.watchnav.com.TurnAlertsTest'
+
       - name: Decode keystore
         run: echo "${{ secrets.KEYSTORE_FILE }}" | base64 -d > $GITHUB_WORKSPACE/my-upload-key.jks
 
@@ -37,6 +41,7 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VERSION_CODE: ${{ github.run_number }}
         run: ./gradlew assembleRelease
 
       - name: Rename APK

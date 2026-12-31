@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -38,23 +39,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.watchnav.com.ui.theme.MyApplicationTheme
-
-enum class Screen {
-    SOURCE_SELECT, API_KEY_SETUP, API_NAV, DASHBOARD, ACCESSIBILITY_GUIDE
-}
-
-fun resolveStartScreen(context: Context): Screen {
-    val prefs = context.getSharedPreferences("watchnav_prefs", Context.MODE_PRIVATE)
-    return when (prefs.getString("nav_source", null)) {
-        "notification", "accessibility" -> Screen.DASHBOARD
-        "api", "api_google" -> if (prefs.getString("maps_api_key", null) != null) Screen.API_NAV
-                               else Screen.API_KEY_SETUP
-        "api_ors" -> if (prefs.getString("ors_api_key", null) != null) Screen.API_NAV
-                     else Screen.API_KEY_SETUP
-        else -> Screen.SOURCE_SELECT
-    }
-}
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
 
@@ -64,7 +53,7 @@ class MainActivity : ComponentActivity() {
         if (isGranted) {
             Toast.makeText(this, "Notification permission granted", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Notification permission required for live visual updates", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Without notifications, directions can't reach your watch", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -72,7 +61,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
@@ -82,57 +71,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MyApplicationTheme {
-                val prefs = getSharedPreferences("watchnav_prefs", Context.MODE_PRIVATE)
-                var currentScreen by remember { mutableStateOf(resolveStartScreen(this)) }
-
                 Scaffold(
                     modifier = Modifier.fillMaxSize().testTag("main_scaffold"),
                     containerColor = Color(0xFF1C1B1F)
                 ) { innerPadding ->
-                    when (currentScreen) {
-                        Screen.SOURCE_SELECT -> SourceSelectionScreen(
-                            modifier = Modifier.padding(innerPadding),
-                            onSelect = { source ->
-                                prefs.edit().putString("nav_source", source).apply()
-                                currentScreen = when (source) {
-                                    "notification" -> Screen.DASHBOARD
-                                    "api_google", "api_ors" -> Screen.API_KEY_SETUP
-                                    "accessibility" -> {
-                                        val shown = prefs.getBoolean("accessibility_guide_shown", false)
-                                        if (shown) Screen.DASHBOARD else Screen.ACCESSIBILITY_GUIDE
-                                    }
-                                    else -> Screen.DASHBOARD
-                                }
-                            }
-                        )
-
-                        Screen.API_KEY_SETUP -> ApiKeySetupScreen(
-                            modifier = Modifier.padding(innerPadding),
-                            onKeySaved = { currentScreen = Screen.API_NAV },
-                            onBack = { currentScreen = Screen.SOURCE_SELECT }
-                        )
-
-                        Screen.API_NAV -> ApiNavigationScreen(
-                            modifier = Modifier.padding(innerPadding),
-                            onChangeMethod = {
-                                prefs.edit().remove("nav_source").apply()
-                                currentScreen = Screen.SOURCE_SELECT
-                            }
-                        )
-
-                        Screen.DASHBOARD -> DashboardScreen(
-                            modifier = Modifier.padding(innerPadding).fillMaxSize(),
-                            onChangeMethod = {
-                                prefs.edit().remove("nav_source").apply()
-                                currentScreen = Screen.SOURCE_SELECT
-                            }
-                        )
-
-                        Screen.ACCESSIBILITY_GUIDE -> AccessibilityGuideScreen(
-                            modifier = Modifier.padding(innerPadding),
-                            onContinue = { currentScreen = Screen.DASHBOARD }
-                        )
-                    }
+                    DashboardScreen(modifier = Modifier.padding(innerPadding).fillMaxSize())
                 }
             }
         }
@@ -140,14 +83,12 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun DashboardScreen(
-    modifier: Modifier = Modifier,
-    onChangeMethod: (() -> Unit)? = null
-) {
+fun DashboardScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
 
     var isNotificationEnabled by remember { mutableStateOf(false) }
+    var canPost by remember { mutableStateOf(true) }
     var isMapsInstalled by remember { mutableStateOf(false) }
     var isNothingXInstalled by remember { mutableStateOf(false) }
     val isServiceConnected by NavListenerService.isServiceConnected.collectAsState()
@@ -157,6 +98,7 @@ fun DashboardScreen(
     val checkStatus = {
         BridgeState.isEnabledNow(context)   // loads the persisted value on first pass
         isNotificationEnabled = isNotificationServiceEnabled(context)
+        canPost = NavNotificationHelper.canPost(context)
         isMapsInstalled = isPackageInstalled(context, "com.google.android.apps.maps") ||
                           isPackageInstalled(context, "com.waze")
         isNothingXInstalled = isPackageInstalled(context, "com.nothing.x") ||
@@ -165,9 +107,20 @@ fun DashboardScreen(
                               isPackageInstalled(context, "com.nothing.smartcenter")
     }
 
-    LaunchedEffect(Unit) {
-        checkStatus()
+    // Re-check every time the user returns, e.g. from Android's settings screens.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            checkStatus()
+            delay(750) // the system normally binds the listener by itself; give it a moment
+            if (isNotificationEnabled && !NavListenerService.isServiceConnected.value) {
+                NavListenerService.requestReconnect(context)
+            }
+        }
     }
+
+    // Access can also be granted or revoked while the dashboard stays on screen.
+    LaunchedEffect(isServiceConnected) { checkStatus() }
 
     Column(
         modifier = modifier
@@ -176,7 +129,7 @@ fun DashboardScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        AppHeader(onChangeMethod = onChangeMethod)
+        AppHeader()
 
         BridgeToggleCard(
             isEnabled = isBridgeEnabled,
@@ -194,23 +147,28 @@ fun DashboardScreen(
         GlobalStatusCard(
             isNotificationEnabled = isNotificationEnabled,
             isServiceConnected = isServiceConnected,
+            canPost = canPost,
             isBridgeEnabled = isBridgeEnabled
         )
 
         CustomActionPanel(
             context = context,
             isNotificationEnabled = isNotificationEnabled,
+            isServiceConnected = isServiceConnected,
+            canPost = canPost,
             onRefresh = { checkStatus() }
         )
 
         SystemChecklistCard(
             isNotificationEnabled = isNotificationEnabled,
+            canPost = canPost,
             isMapsInstalled = isMapsInstalled,
             isNothingXInstalled = isNothingXInstalled
         )
 
         ActiveNavigationCard(
             activeDirection = activeDirection,
+            isBridgeEnabled = isBridgeEnabled,
             onTriggerTest = {
                 val dummyDirection = NavDirection(
                     instruction = "Turn Right onto Grand Avenue",
@@ -236,7 +194,7 @@ fun DashboardScreen(
 }
 
 @Composable
-fun AppHeader(modifier: Modifier = Modifier, onChangeMethod: (() -> Unit)? = null) {
+fun AppHeader(modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -263,33 +221,6 @@ fun AppHeader(modifier: Modifier = Modifier, onChangeMethod: (() -> Unit)? = nul
                 color = Color(0xFFE6E1E5),
                 letterSpacing = (-0.5).sp
             )
-        }
-
-        if (onChangeMethod != null) {
-            IconButton(
-                onClick = onChangeMethod,
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = "Change navigation method",
-                    tint = Color(0xFFD0BCFF),
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        } else {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .background(Color(0xFF49454F), RoundedCornerShape(16.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(Color(0xFFD0BCFF), RoundedCornerShape(4.dp))
-                )
-            }
         }
     }
 }
@@ -375,9 +306,10 @@ fun BridgeToggleCard(
 fun GlobalStatusCard(
     isNotificationEnabled: Boolean,
     isServiceConnected: Boolean,
-    isBridgeEnabled: Boolean = true
+    canPost: Boolean,
+    isBridgeEnabled: Boolean
 ) {
-    val isPermissionReady = isNotificationEnabled && isServiceConnected
+    val isPermissionReady = isNotificationEnabled && isServiceConnected && canPost
     val isSystemReady = isPermissionReady && isBridgeEnabled
 
     Card(
@@ -464,6 +396,7 @@ fun GlobalStatusCard(
                 text = when {
                     isSystemReady -> "Ready to bridge navigation notifications to your CMF Watch 3 Pro."
                     isPermissionReady -> "Turned off above. Maps can navigate without WatchNav interrupting your watch."
+                    !canPost -> "WatchNav's notifications are blocked, so nothing can reach your watch."
                     else -> "Access setup requested. Read notifications permission missing or listener offline."
                 },
                 fontSize = 14.sp,
@@ -477,6 +410,7 @@ fun GlobalStatusCard(
 @Composable
 fun SystemChecklistCard(
     isNotificationEnabled: Boolean,
+    canPost: Boolean,
     isMapsInstalled: Boolean,
     isNothingXInstalled: Boolean
 ) {
@@ -503,7 +437,12 @@ fun SystemChecklistCard(
                 description = "Required to intercept Google Maps/Waze turn lists"
             )
             ChecklistItem(
-                label = "Google Maps install detected",
+                label = "WatchNav notifications allowed",
+                isOk = canPost,
+                description = "Required to pass directions on to your watch"
+            )
+            ChecklistItem(
+                label = "Google Maps or Waze detected",
                 isOk = isMapsInstalled,
                 description = "Required as primary navigation engine source"
             )
@@ -556,10 +495,71 @@ fun ChecklistItem(label: String, isOk: Boolean, description: String) {
     }
 }
 
+/** Shown while the notification listener is not delivering anything. */
+@Composable
+private fun ConnectionHelp(context: Context, isNotificationEnabled: Boolean) {
+    val linkColors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFD0BCFF))
+    Column(modifier = Modifier.fillMaxWidth().testTag("connection_help")) {
+        if (isNotificationEnabled) {
+            Text(
+                text = "Listener disconnected. Tap Reconnect. If it stays disconnected, turn WatchNav off and on again in Notification access.",
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = Color(0xFFCAC4D0)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        NavListenerService.requestReconnect(context)
+                        Toast.makeText(context, "Reconnect requested", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = linkColors
+                ) { Text("Reconnect") }
+                TextButton(
+                    onClick = { openSettings(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                    colors = linkColors
+                ) { Text("Notification access") }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Text(
+                text = "Switch greyed out? Android restricts apps installed from an APK. Open App info, tap the ⋮ menu, choose 'Allow restricted settings', then grant access again.",
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = Color(0xFFCAC4D0)
+            )
+            TextButton(
+                onClick = { openSettings(context, appInfoIntent(context)) },
+                colors = linkColors
+            ) { Text("Open App info") }
+        }
+    }
+}
+
+private fun appInfoIntent(context: Context) = Intent(
+    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+    Uri.fromParts("package", context.packageName, null)
+)
+
+private fun notificationSettingsIntent(context: Context) =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    } else appInfoIntent(context)
+
+private fun openSettings(context: Context, intent: Intent) {
+    try {
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (e: Exception) {
+        Toast.makeText(context, "Could not open Settings: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
 @Composable
 fun CustomActionPanel(
     context: Context,
     isNotificationEnabled: Boolean,
+    isServiceConnected: Boolean,
+    canPost: Boolean,
     onRefresh: () -> Unit
 ) {
     Column(
@@ -568,17 +568,7 @@ fun CustomActionPanel(
     ) {
         if (!isNotificationEnabled) {
             Button(
-                onClick = {
-                    try {
-                        context.startActivity(
-                            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                        )
-                    } catch (e: Exception) {
-                        Toast.makeText(context, "Could not open Notification Settings: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
-                },
+                onClick = { openSettings(context, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(56.dp)
@@ -600,6 +590,24 @@ fun CustomActionPanel(
             }
         }
 
+        if (!isNotificationEnabled || !isServiceConnected) {
+            ConnectionHelp(context = context, isNotificationEnabled = isNotificationEnabled)
+        }
+
+        if (!canPost) {
+            Button(
+                onClick = { openSettings(context, notificationSettingsIntent(context)) },
+                modifier = Modifier.fillMaxWidth().height(56.dp).testTag("allow_notifications_button"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFD0BCFF),
+                    contentColor = Color(0xFF381E72)
+                ),
+                shape = RoundedCornerShape(28.dp)
+            ) {
+                Text(text = "ALLOW NOTIFICATIONS", fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+            }
+        }
+
         OutlinedButton(
             onClick = onRefresh,
             modifier = Modifier.fillMaxWidth().height(50.dp),
@@ -617,6 +625,7 @@ fun CustomActionPanel(
 @Composable
 fun ActiveNavigationCard(
     activeDirection: NavDirection?,
+    isBridgeEnabled: Boolean,
     onTriggerTest: () -> Unit,
     onClearTest: () -> Unit
 ) {
@@ -684,6 +693,7 @@ fun ActiveNavigationCard(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = onTriggerTest,
+                    enabled = isBridgeEnabled,
                     modifier = Modifier.weight(1f).height(44.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4A4458), contentColor = Color(0xFFEADDFF)),
                     shape = RoundedCornerShape(22.dp)
@@ -722,10 +732,11 @@ fun SetupInstructionsCard() {
                 Spacer(modifier = Modifier.height(12.dp))
                 HorizontalDivider(color = Color(0xFF49454F))
                 Spacer(modifier = Modifier.height(12.dp))
-                InstructionStep(order = "1", text = "Grant notification reader access permission by clicking 'Grant Notification Access' at the top.")
+                InstructionStep(order = "1", text = "Grant notification reader access permission by tapping 'GRANT PERMISSIONS' above.")
                 InstructionStep(order = "2", text = "Open the Nothing X App on your phone. Go to Watch Settings -> Notification Options. Scroll to find and whitelist/enable 'WatchNav' in the companion forwarding list.")
-                InstructionStep(order = "3", text = "Go to Phone Settings -> Apps -> Google Maps -> Battery. Choose 'Unrestricted' battery optimization so maps updates aren't frozen during background routing.")
-                InstructionStep(order = "4", text = "Set WatchNav App's battery settings to 'Unrestricted' (optional, but highly recommended for uninterrupted trips).")
+                InstructionStep(order = "3", text = "In the same list, turn Google Maps and Waze OFF so your watch doesn't show every direction twice. Keep their notifications ON in your phone's settings: WatchNav reads them.")
+                InstructionStep(order = "4", text = "Go to Phone Settings -> Apps -> Google Maps -> Battery. Choose 'Unrestricted' battery optimization so maps updates aren't frozen during background routing.")
+                InstructionStep(order = "5", text = "Set WatchNav App's battery settings to 'Unrestricted' (optional, but highly recommended for uninterrupted trips).")
             }
         }
 

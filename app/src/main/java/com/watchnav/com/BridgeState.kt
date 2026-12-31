@@ -35,8 +35,17 @@ object BridgeState {
         if (!loaded) {
             _isEnabled.value = prefs(context).getBoolean(KEY_ENABLED, true)
             loaded = true
+            removeLegacyPrefs(context)
         }
         return _isEnabled.value
+    }
+
+    /** Drops API keys and mode choices saved by versions that had other navigation sources. */
+    private fun removeLegacyPrefs(context: Context) {
+        val editor = prefs(context).edit()
+        listOf("maps_api_key", "ors_api_key", "nav_source", "accessibility_guide_shown")
+            .forEach(editor::remove)
+        editor.apply()
     }
 
     /**

@@ -1,7 +1,8 @@
 package com.watchnav.com
 
 import android.app.Notification
-import android.os.Build
+import android.content.ComponentName
+import android.content.Context
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -17,37 +18,27 @@ class NavListenerService : NotificationListenerService() {
 
     companion object {
         private const val TAG = "NavListenerService"
-        private val MAPS_PACKAGES = setOf("com.google.android.apps.maps", "com.waze")
+        private const val WAZE_PACKAGE = "com.waze"
+        private val MAPS_PACKAGES = setOf("com.google.android.apps.maps", WAZE_PACKAGE)
 
         private val _isServiceConnected = MutableStateFlow(false)
         val isServiceConnected = _isServiceConnected.asStateFlow()
 
-        // Regex reused across calls — compiled once
-        private val DISTANCE_DETECT_REGEX = Regex("""\d+\.?\d*\s?(?:m\b|km|ft|mi)""", RegexOption.IGNORE_CASE)
-        private val DISTANCE_PREFIX_REGEX = Regex("""^In \d+(?:\.\d+)?\s?(?:m\b|km|ft|mi)[,\s]*""", RegexOption.IGNORE_CASE)
-        private val DISTANCE_EXTRACT_REGEX = Regex("""In (\d+(?:\.\d+)?\s?(?:m\b|km|ft|mi))""", RegexOption.IGNORE_CASE)
-        private val DISTANCE_FALLBACK_REGEX = Regex("""(\d+(?:\.\d+)?\s?(?:m\b|km|ft|mi))""", RegexOption.IGNORE_CASE)
-        private val STREET_CLEAN_REGEX = Regex(
-            """^(?:""" +
-            """Turn\s+(?:left|right|slight\s+left|slight\s+right|sharp\s+left|sharp\s+right)\s+(?:onto|on)\s+|""" +
-            """Head\s+(?:north|south|east|west|northeast|northwest|southeast|southwest)\s+(?:on|towards|toward)\s+|""" +
-            """Continue\s+onto\s+|""" +
-            """Merge\s+onto\s+|""" +
-            """Keep\s+(?:left|right)\s+(?:to\s+stay\s+on\s+|onto\s+)?|""" +
-            """Take\s+the\s+[^\s]+\s+exit\s+(?:onto\s+)?|""" +
-            """Exit\s+onto\s+|""" +
-            """Slight\s+(?:left|right)\s+(?:onto\s+)?|""" +
-            """Sharp\s+(?:left|right)\s+(?:onto\s+)?""" +
-            """)(.+)""",
-            RegexOption.IGNORE_CASE
-        )
+        /** Asks the system to bind the listener again after it was dropped. */
+        fun requestReconnect(context: Context) {
+            try {
+                requestRebind(ComponentName(context, NavListenerService::class.java))
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Rebind denied: ${e.message}")
+            }
+        }
     }
 
-    private var isForegroundStarted = false
+    // Key of the notification currently providing guidance; null when none is.
+    private var activeKey: String? = null
 
-    // Debounce: skip re-posting the same instruction within 5 seconds
-    private var lastInstruction = ""
-    private var lastPostedMs = 0L
+    private var lastDirection: NavDirection? = null
+    private val turnAlerts = TurnAlerts()
 
     private var scope: CoroutineScope? = null
 
@@ -55,13 +46,16 @@ class NavListenerService : NotificationListenerService() {
         super.onListenerConnected()
         _isServiceConnected.value = true
 
-        // Tear the bridge down the moment the user flips the master switch off,
+        BridgeState.isEnabledNow(this) // load the persisted value before observing it
+
+        // Emits the current value first, so this also picks up a trip already in
+        // progress on connect. After that it follows the master switch immediately,
         // instead of waiting for the next Maps notification.
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         scope = newScope
         newScope.launch {
             BridgeState.isEnabled.collect { enabled ->
-                if (!enabled) tearDownBridge()
+                if (enabled) recoverGuidance() else tearDownBridge()
             }
         }
 
@@ -71,21 +65,18 @@ class NavListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         _isServiceConnected.value = false
-        isForegroundStarted = false
         scope?.cancel()
         scope = null
+        if (activeKey != null) tearDownBridge()
         Log.d(TAG, "Notification listener disconnected.")
     }
 
-    /** Clears the watch alert and drops out of the foreground. */
+    /** Clears the watch alert and forgets the current trip. */
     private fun tearDownBridge() {
+        activeKey = null
         NavNotificationHelper.cancel(this)
-        lastInstruction = ""
-        lastPostedMs = 0L
-        if (isForegroundStarted) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            isForegroundStarted = false
-        }
+        lastDirection = null
+        turnAlerts.reset()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -101,111 +92,77 @@ class NavListenerService : NotificationListenerService() {
             return
         }
 
-        val extras = sbn.notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
-
-        Log.d(TAG, "Notification from $packageName — Title='$title', Text='$text'")
-
-        val lowerTitle = title.lowercase()
-        val lowerText = text.lowercase()
-        val combined = "$lowerTitle $lowerText"
-
-        // 1. Filter: must be a navigation notification
-        val keywords = listOf(
-            "turn", "head", "continue", "merge", "exit",
-            "arrive", "arrived", "destination", "roundabout", "keep", "take"
-        )
-        val isNavNotification = keywords.any { combined.contains(it) }
-                || DISTANCE_DETECT_REGEX.containsMatchIn(combined)
-
-        if (!isNavNotification) {
-            Log.d(TAG, "Filtered out: no nav keywords or distance pattern.")
-            return
+        val direction = parse(sbn)
+        if (direction != null) {
+            publish(sbn.key, direction)
+        } else if (sbn.key == activeKey) {
+            // Guidance ended or the trip arrived; another notification may still have it.
+            recoverGuidance(excludedKey = sbn.key)
         }
+    }
 
-        // 2. Arrival detection — clear state and stop
-        if (combined.contains("arrived") || combined.contains("you have arrived")) {
-            Log.d(TAG, "Arrived at destination. Clearing navigation.")
-            tearDownBridge()
-            return
+    private fun parse(sbn: StatusBarNotification): NavDirection? {
+        val notification = sbn.notification
+        val isNavigation = notification.category == Notification.CATEGORY_NAVIGATION
+        val isGroupSummary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
+        if (isGroupSummary && !isNavigation) return null
+
+        return try {
+            val extras = notification.extras ?: return null
+            val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES).orEmpty()
+            NavParser.parse(
+                fields = listOf(
+                    Notification.EXTRA_TITLE,
+                    Notification.EXTRA_TITLE_BIG,
+                    Notification.EXTRA_TEXT,
+                    Notification.EXTRA_BIG_TEXT
+                ).map { extras.getCharSequence(it)?.toString() } + lines.map { it?.toString() },
+                isNavigation = isNavigation,
+                // Waze was never required to be ongoing here, so keep accepting it.
+                isLive = sbn.isOngoing || sbn.packageName == WAZE_PACKAGE
+            )
+        } catch (e: RuntimeException) {
+            // Extras come from another app and can fail to unparcel.
+            Log.w(TAG, "Unreadable notification from ${sbn.packageName}: ${e.message}")
+            null
         }
+    }
 
-        // 3. Parse distance
-        var distance = ""
-        val distanceMatch = DISTANCE_EXTRACT_REGEX.find(title) ?: DISTANCE_EXTRACT_REGEX.find(text)
-        if (distanceMatch != null) {
-            distance = distanceMatch.groupValues[1]
-        } else {
-            val fallbackMatch = DISTANCE_FALLBACK_REGEX.find(title) ?: DISTANCE_FALLBACK_REGEX.find(text)
-            if (fallbackMatch != null) distance = fallbackMatch.groupValues[1]
+    /** Uses the newest guidance still on screen, or clears the watch if ours is gone. */
+    private fun recoverGuidance(excludedKey: String? = null) {
+        val notifications = try {
+            activeNotifications.orEmpty()
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Cannot read active notifications: ${e.message}")
+            emptyArray()
         }
+        val found = notifications
+            .filter { it.packageName in MAPS_PACKAGES && it.key != excludedKey }
+            .sortedByDescending { it.postTime }
+            .firstNotNullOfOrNull { sbn -> parse(sbn)?.let { sbn.key to it } }
 
-        // 4. Extract instruction — strip "In 300 m," prefix from title
-        var instruction = title.replace(DISTANCE_PREFIX_REGEX, "").trim()
-        if (instruction.isEmpty()) {
-            instruction = if (text.contains("·")) text.split("·").first().trim() else text.trim()
-        }
-        if (instruction.isBlank()) instruction = "Continue"
+        if (found != null) publish(found.first, found.second)
+        else if (activeKey != null) tearDownBridge()
+    }
 
-        // 5. Extract street name — strip leading direction verb
-        val rawStreet = if (text.contains("·")) text.split("·").first().trim() else text.trim()
-        var street = rawStreet
-        val cleanMatch = STREET_CLEAN_REGEX.find(rawStreet)
-        if (cleanMatch != null && cleanMatch.groupValues[1].isNotBlank()) {
-            street = cleanMatch.groupValues[1].trim()
-        }
-        if (street.isBlank()) street = text
+    private fun publish(key: String, direction: NavDirection) {
+        activeKey = key
 
-        val lowerInst = instruction.lowercase()
-        val action = when {
-            lowerInst.contains("sharp left") -> "Sharp Left"
-            lowerInst.contains("slight left") -> "Slight Left"
-            lowerInst.contains("sharp right") -> "Sharp Right"
-            lowerInst.contains("slight right") -> "Slight Right"
-            lowerInst.contains("left") -> "Left"
-            lowerInst.contains("right") -> "Right"
-            else -> ""
-        }
+        if (direction == lastDirection) return
+        lastDirection = direction
 
-        val direction = NavDirection(
-            instruction = instruction,
-            distance = distance,
-            street = street,
-            action = action
-        )
-
-        // 6. Debounce — skip identical instruction within 5 s
-        val now = System.currentTimeMillis()
-        if (direction.instruction == lastInstruction && now - lastPostedMs < 5_000L) {
-            Log.d(TAG, "Debounced: same instruction '${direction.instruction}' within 5s.")
-            return
-        }
-        lastInstruction = direction.instruction
-        lastPostedMs = now
-
-        Log.d(TAG, "Parsed: $direction")
-        NavNotificationHelper.post(this, direction)
-
-        // 7. Start foreground once — keeps service alive during active navigation
-        if (!isForegroundStarted) {
-            try {
-                val foregroundNotif = NavNotificationHelper.buildServiceNotification(this)
-                startForeground(NavNotificationHelper.SERVICE_NOTIFICATION_ID, foregroundNotif)
-                isForegroundStarted = true
-            } catch (e: Exception) {
-                Log.e(TAG, "startForeground failed: ${e.message}")
-            }
-        }
+        val alert = turnAlerts.shouldAlert(direction)
+        Log.d(TAG, "Parsed (alert=$alert): $direction")
+        NavNotificationHelper.post(this, direction, alert)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         super.onNotificationRemoved(sbn)
         if (sbn == null) return
 
-        if (MAPS_PACKAGES.contains(sbn.packageName)) {
+        if (sbn.key == activeKey) {
             Log.d(TAG, "Navigation notification removed for ${sbn.packageName}.")
-            tearDownBridge()
+            recoverGuidance(excludedKey = sbn.key)
         }
     }
 }
