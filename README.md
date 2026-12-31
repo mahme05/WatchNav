@@ -11,6 +11,15 @@
 
 WatchNav bridges navigation directions from your phone to your **CMF Watch 3 Pro** (or any Nothing smartwatch). It reads the Google Maps or Waze navigation notification and forwards each direction to your watch through the **Nothing X** companion app. No API key or location permission needed.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/live-turn.png" width="24%" alt="Dashboard showing a left turn onto Main Street in 200 m" />
+  <img src="docs/screenshots/live-turn-dark.png" width="24%" alt="The same turn in the dark theme" />
+  <img src="docs/screenshots/ready.png" width="24%" alt="Dashboard ready for the next trip" />
+  <img src="docs/screenshots/setup-needed.png" width="24%" alt="Dashboard asking for notification access" />
+</p>
+
 ## How It Works
 
 ```
