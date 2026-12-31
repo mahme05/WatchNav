@@ -25,9 +25,10 @@ Maps/Waze notification
 - Alerts once when a turn is announced and once more within 200 m; other distance updates are silent
 - Picks up a trip already in progress, and clears the watch when it ends
 - Master on/off switch
-- Live in-app monitor — see parsed directions in real time
-- Trigger Test button — simulate a turn without opening Maps
+- Dashboard with a watch face showing the current direction, in light and dark themes
+- **Send a test direction** to check your watch without opening Maps
 - Setup checklist that flags missing access or blocked notifications, with a Reconnect button if the listener drops
+- Checks this repo for new releases when opened and installs them after you confirm
 - Reconnects after a reboot
 
 ## Requirements
@@ -74,13 +75,16 @@ Run the tests with:
 ./gradlew testDebugUnitTest
 ```
 
-Every push to `main` runs the navigation tests, then builds and publishes a release APK.
+Every push to `main` runs the tests, then builds and publishes a release APK.
 
 ## Project Structure
 
 ```
 app/src/main/java/com/watchnav/com/
-├── MainActivity.kt             # Dashboard UI
+├── MainActivity.kt             # App entry, notification permission
+├── DashboardScreen.kt          # Dashboard UI
+├── WatchDial.kt                # Watch face showing the current turn
+├── AppUpdater.kt               # In-app updates from GitHub releases
 ├── NavListenerService.kt       # Listens to Maps/Waze notifications
 ├── NavParser.kt                # Notification text → NavDirection
 ├── TurnAlerts.kt               # Decides which updates buzz the watch
@@ -96,8 +100,9 @@ app/src/main/java/com/watchnav/com/
 |---|---|
 | `BIND_NOTIFICATION_LISTENER_SERVICE` | Read navigation notifications |
 | `POST_NOTIFICATIONS` | Post alerts for watch forwarding |
+| `INTERNET` | Check GitHub for new releases and download them |
+| `REQUEST_INSTALL_PACKAGES` | Open Android's installer for a downloaded update |
 | `RECEIVE_BOOT_COMPLETED` | Reconnect the listener after reboot |
-| `QUERY_ALL_PACKAGES` | Check whether Maps, Waze and Nothing X are installed |
 
 ## Credits
 

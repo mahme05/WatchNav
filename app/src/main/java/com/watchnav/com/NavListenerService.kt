@@ -152,7 +152,8 @@ class NavListenerService : NotificationListenerService() {
         lastDirection = direction
 
         val alert = turnAlerts.shouldAlert(direction)
-        Log.d(TAG, "Parsed (alert=$alert): $direction")
+        // Directions reveal where the user is going, so keep them out of release logs.
+        if (BuildConfig.DEBUG) Log.d(TAG, "Parsed (alert=$alert): $direction")
         NavNotificationHelper.post(this, direction, alert)
     }
 
